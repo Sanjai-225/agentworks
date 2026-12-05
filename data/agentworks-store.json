@@ -1,0 +1,220 @@
+{
+  "version": 1,
+  "savedAt": "2026-12-04T18:23:35.042Z",
+  "users": [
+    {
+      "id": "user_demo",
+      "email": "demo@oneinfer.ai",
+      "passwordHash": "e5aa4685cedbb79f1bcde4b67c5822f949dfc9ff937d8acf579278299256d41eaf174dc595625a5646aaf54d4cd547e6615c7ddc1cfb841b1c88164c2805c88f",
+      "salt": "ede553da6281a6b2e940a6fd6176658e",
+      "createdAt": "2026-12-04T18:23:34.992Z"
+    }
+  ],
+  "credentials": [],
+  "workflows": [
+    {
+      "id": "wf_e8404dea-db8",
+      "userId": "user_demo",
+      "name": "Support Ticket Triage (Starter)",
+      "description": "Classifies an incoming customer message with Gemini, routes urgent requests to human approval, and formats a final response.",
+      "definition": {
+        "schema_version": 2,
+        "workflow_id": "wf_e8404dea-db8",
+        "workflow_name": "Support Ticket Triage (Starter)",
+        "description": "Classifies an incoming customer message with Gemini, routes urgent requests to human approval, and formats a final response.",
+        "nodes": [
+          {
+            "id": "chat_trigger_1",
+            "type": "chat_trigger",
+            "operation": "core.chat_trigger",
+            "label": "Incoming Message",
+            "config": {
+              "placeholder": "Describe a customer issue…",
+              "sample_message": "URGENT: Our production checkout API is returning 502 errors since 10am!"
+            },
+            "inputs": {},
+            "on_error": "fail",
+            "ui": {
+              "position": {
+                "x": 0,
+                "y": 0
+              }
+            }
+          },
+          {
+            "id": "ai_generate_1",
+            "type": "ai_generate",
+            "operation": "ai.generate",
+            "label": "Classify Priority",
+            "config": {
+              "model": {
+                "provider": "gemini",
+                "model": "gemini-4-hydrogen",
+                "thinking_level": "LOW",
+                "max_output_tokens": 1024,
+                "timeout_seconds": 60
+              },
+              "prompt_source": "define",
+              "system_prompt": "You are a customer support triage assistant. Classify incoming messages accurately.",
+              "prompt": "Analyze this customer message and return JSON with priority (high, medium, low), category, and a brief suggested_reply:\n\n{{trigger.message}}",
+              "inputs": {},
+              "grounding": {
+                "google_search": false,
+                "url_context": false
+              },
+              "output_format": "json",
+              "output_schema": {
+                "type": "object",
+                "properties": {
+                  "priority": {
+                    "type": "string",
+                    "enum": [
+                      "high",
+                      "medium",
+                      "low"
+                    ]
+                  },
+                  "category": {
+                    "type": "string"
+                  },
+                  "suggested_reply": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "priority",
+                  "category",
+                  "suggested_reply"
+                ]
+              }
+            },
+            "inputs": {},
+            "on_error": "fail",
+            "ui": {
+              "position": {
+                "x": 310,
+                "y": 0
+              }
+            }
+          },
+          {
+            "id": "if_1",
+            "type": "condition",
+            "operation": "core.if",
+            "label": "Is High Priority?",
+            "config": {
+              "conditions": {
+                "combinator": "all",
+                "rules": [
+                  {
+                    "left": "{{nodes.ai_generate_1.output.result.priority}}",
+                    "operator": "eq",
+                    "right": "high"
+                  }
+                ]
+              }
+            },
+            "inputs": {},
+            "on_error": "fail",
+            "ui": {
+              "position": {
+                "x": 620,
+                "y": 0
+              }
+            }
+          },
+          {
+            "id": "approval_1",
+            "type": "approval",
+            "operation": "hitl.approval",
+            "label": "Escalation Approval",
+            "config": {
+              "title": "Approve Urgent Escalation",
+              "description": "Review the high-priority customer ticket before sending escalation response.",
+              "review_data": "{{nodes.ai_generate_1.output.result}}",
+              "on_reject": "branch"
+            },
+            "inputs": {},
+            "on_error": "fail",
+            "ui": {
+              "position": {
+                "x": 930,
+                "y": -110
+              }
+            }
+          },
+          {
+            "id": "end_1",
+            "type": "end",
+            "operation": "core.end",
+            "label": "Complete",
+            "config": {
+              "output": {
+                "triage": "{{nodes.ai_generate_1.output.result}}",
+                "original_message": "{{trigger.message}}"
+              }
+            },
+            "inputs": {},
+            "on_error": "fail",
+            "ui": {
+              "position": {
+                "x": 1240,
+                "y": 0
+              }
+            }
+          }
+        ],
+        "edges": [
+          {
+            "id": "e_1",
+            "source": "chat_trigger_1",
+            "target": "ai_generate_1",
+            "source_port": "main",
+            "target_port": "main"
+          },
+          {
+            "id": "e_2",
+            "source": "ai_generate_1",
+            "target": "if_1",
+            "source_port": "main",
+            "target_port": "main"
+          },
+          {
+            "id": "e_3",
+            "source": "if_1",
+            "target": "approval_1",
+            "source_port": "true",
+            "target_port": "main"
+          },
+          {
+            "id": "e_4",
+            "source": "if_1",
+            "target": "end_1",
+            "source_port": "false",
+            "target_port": "main"
+          },
+          {
+            "id": "e_5",
+            "source": "approval_1",
+            "target": "end_1",
+            "source_port": "approved",
+            "target_port": "main"
+          }
+        ],
+        "start_nodes": [
+          "chat_trigger_1"
+        ],
+        "end_nodes": [
+          "end_1"
+        ]
+      },
+      "webhookToken": null,
+      "active": true,
+      "createdAt": "2026-12-04T18:23:34.993Z",
+      "updatedAt": "2026-12-04T18:23:34.993Z"
+    }
+  ],
+  "webhooksByToken": [],
+  "forms": [],
+  "hubRepos": []
+}

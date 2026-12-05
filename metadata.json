@@ -1,0 +1,6 @@
+{
+  "name": "OneInfer AgentWorks",
+  "description": "Collaborative AI Agent Workspace & Orchestration Platform for OneInfer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
