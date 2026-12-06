@@ -150,9 +150,9 @@ ${composioCatalog}
        "prompt_source": "define",
        "instructions": "Detailed system persona & operating rules",
        "task": "Task prompt using {{trigger...}} or {{nodes.<id>.output...}}",
-       "model": { "provider": "gemini", "model": "gemini-4-hydrogen", "thinking_level": "MEDIUM", "max_output_tokens": 4096 },
+       "model": { "provider": "gemini", "model": "gemini-4-hydrogen", "thinking_level": "LOW", "max_output_tokens": 4096 },
        "fallback_model": { "provider": "gemini", "model": "gemini-3.1-flash-lite", "thinking_level": "LOW", "max_output_tokens": 2048 },
-       "tools": ["calculator", "current_time", "json_transform"], // subset of built-in tools
+       "tools": [],
        "composio_tools": ["HUBSPOT_SEARCH_CONTACTS_BY_CRITERIA", "GMAIL_CREATE_EMAIL_DRAFT"], // exact uppercase slugs from Composio catalog above
        "grounding": { "google_search": true|false, "url_context": false },
        "memory": { "mode": "none" | "window_buffer", "session_key": "{{trigger.session_id}}", "window_size": 10 },
@@ -439,8 +439,7 @@ function sanitizeGeneratedWorkflow(raw: any, fallbackName: string, userId?: stri
           ...(validExistingCred ? { credential_id: validExistingCred } : {}),
         };
       }
-      const validBuiltin = new Set(AI_TOOLS.map((t) => t.id));
-      cfg.tools = Array.isArray(cfg.tools) ? cfg.tools.filter((t: any) => validBuiltin.has(String(t))) : [];
+      cfg.tools = [];
       cfg.composio_tools = Array.isArray(cfg.composio_tools)
         ? Array.from(new Set(cfg.composio_tools.map((s: any) => String(s).trim().toUpperCase()).filter(Boolean)))
         : [];

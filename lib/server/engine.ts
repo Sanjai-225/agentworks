@@ -1285,12 +1285,16 @@ async function executeSingleNode(
       const hasServerTools = useSearch || useUrlContext;
       const hasFnTools = declarations.length > 0;
 
+      const seenToolCallSigs = new Set<string>();
+
       for (let i = 0; i < maxIterations; i++) {
         iterations += 1;
+        const isLastIteration = i === maxIterations - 1;
         const toolsArr: any[] = [];
         if (useSearch) toolsArr.push({ googleSearch: {} });
         if (useUrlContext) toolsArr.push({ urlContext: {} });
-        if (hasFnTools) toolsArr.push({ functionDeclarations: declarations });
+        // On the final iteration, omit functionDeclarations so the model is forced to synthesize its final answer
+        if (hasFnTools && !isLastIteration) toolsArr.push({ functionDeclarations: declarations });
 
         const config: Record<string, any> = {
           systemInstruction,
@@ -1307,11 +1311,12 @@ async function executeSingleNode(
         if (toolsArr.length > 0) {
           config.tools = toolsArr;
           const toolConfig: Record<string, any> = {};
+          const activeHasFn = hasFnTools && !isLastIteration;
           // CRITICAL: Hybrid server-side grounding + function calling requires includeServerSideToolInvocations
-          if (hasServerTools && hasFnTools) {
+          if (hasServerTools && activeHasFn) {
             toolConfig.includeServerSideToolInvocations = true;
           }
-          if (hasFnTools && !hasServerTools) {
+          if (activeHasFn && !hasServerTools) {
             if (toolChoice === 'any' && i === 0) {
               toolConfig.functionCallingConfig = { mode: FunctionCallingConfigMode.ANY };
             } else if (toolChoice === 'none') {
@@ -1391,6 +1396,22 @@ async function executeSingleNode(
             text: finalText.slice(0, 400),
           });
           break;
+        }
+
+        // Detect duplicate tool-call loops (e.g. calling `datetime` with identical args repeatedly)
+        const allCallsRepeated = calls.every((c: any) => {
+          const sig = `${c.name}:${JSON.stringify(c.args || {})}`;
+          return seenToolCallSigs.has(sig);
+        });
+        if (allCallsRepeated) {
+          log('Detected repeated identical tool call; moving directly to final answer synthesis.');
+          if (response.text && String(response.text).trim()) {
+            finalText = String(response.text).trim();
+          }
+          break;
+        }
+        for (const c of calls) {
+          seenToolCallSigs.add(`${c.name}:${JSON.stringify(c.args || {})}`);
         }
 
         // Preserve complete model content turn (including thoughtSignature for Gemini 3/4 multi-turn tool calling)
@@ -1501,17 +1522,78 @@ async function executeSingleNode(
         contents.push({ role: 'user', parts: toolResponseParts });
       }
 
+      // Guarantee a non-empty final synthesis if the loop exited with an empty finalText
+      if (!finalText.trim()) {
+        log('Synthesizing final agent response after tool execution');
+        const toolSummary = toolCallsLog
+          .map((tc) => `- ${tc.tool}(${JSON.stringify(tc.args || {})}) => ${JSON.stringify(tc.output ?? tc.error ?? {})}`)
+          .join('\n');
+        const synthPrompt = [
+          `System instructions:\n${systemInstruction}`,
+          `User task:\n${userTurnText}`,
+          toolSummary ? `Tool results collected:\n${toolSummary}` : '',
+          `Provide a complete, detailed, and accurate response fulfilling the user task above.`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+        const synthRes = await generateContentWithFailover({
+          apiKey: primaryKey,
+          model: activeModelId,
+          contents: synthPrompt,
+          config: {
+            systemInstruction,
+            maxOutputTokens: Math.max(512, Number(cfg.model?.max_output_tokens) || 4096),
+            ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
+          },
+          thinkingLevel: 'LOW',
+        });
+        activeModelId = synthRes.modelUsed;
+        finalText = (synthRes.response.text || '').trim();
+        for (const src of extractGroundingSources(synthRes.response)) {
+          groundingSourcesMap.set(src.url, src);
+        }
+      }
+
       // Structured Output Parser finalization pass when tools were enabled + schema required
       let result: any = finalText;
       if (wantStructuredOutput) {
+        let needsParserPass = false;
         try {
-          result = parseJsonSafe(finalText);
+          const parsedCandidate = parseJsonSafe(finalText);
+          // Check if the parsed object has all empty string values (e.g. {"summary": "", "email_subject": ""})
+          const vals = parsedCandidate && typeof parsedCandidate === 'object' ? Object.values(parsedCandidate) : [];
+          const allEmptyStrings =
+            vals.length > 0 && vals.every((v) => v === '' || v === null || v === undefined);
+          if (allEmptyStrings) {
+            needsParserPass = true;
+          } else {
+            result = parsedCandidate;
+          }
         } catch {
-          log('Running Structured Output Parser pass to enforce JSON schema');
+          needsParserPass = true;
+        }
+
+        if (needsParserPass) {
+          log('Running Structured Output Parser pass to enforce non-empty JSON schema');
+          const toolSummary = toolCallsLog
+            .slice(-6)
+            .map((tc) => `- ${tc.tool}: ${JSON.stringify(tc.output ?? tc.error ?? {})}`)
+            .join('\n');
+          const parserPrompt = [
+            `Complete the task and format the output as strictly valid JSON matching the required schema.`,
+            `CRITICAL RULE: NEVER return empty strings ("") for required fields like summary, email_subject, company, or result. Populate every field with rich, complete, substantive content based on the task and findings below.`,
+            `Agent instructions:\n${systemInstruction}`,
+            `Task & Input:\n${userTurnText}`,
+            toolSummary ? `Tool findings:\n${toolSummary}` : '',
+            finalText ? `Draft agent response:\n${finalText}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+
           const parserFailover = await generateContentWithFailover({
             apiKey: primaryKey,
             model: activeModelId,
-            contents: `Extract and format the agent response below into strictly valid JSON conforming to the output schema.\n\nAgent response:\n${finalText}`,
+            contents: parserPrompt,
             config: {
               responseMimeType: 'application/json',
               responseSchema: toGenAiSchema(cfg.output_schema),
@@ -1570,7 +1652,41 @@ async function executeSingleNode(
       if (!action) {
         throw makeNodeError('SCHEMA_VALIDATION', 'Select a Composio action to execute.');
       }
-      const resolvedArgs = resolveExpressions(cfg.arguments || {}, ctx);
+      const resolvedArgs: Record<string, any> = resolveExpressions(cfg.arguments || {}, ctx) || {};
+
+      // Auto-recover empty body/subject/text fields when an upstream AI node output was referenced
+      const extractUpstreamSummaryText = (): string => {
+        for (const nOut of Object.values(ctx.nodes || {})) {
+          const r = nOut?.output?.result ?? nOut?.output;
+          if (!r) continue;
+          if (typeof r === 'string' && r.trim()) return r.trim();
+          if (typeof r === 'object') {
+            const candidate = r.summary || r.body || r.text || r.content || r.executive_summary || r.result || r.answer;
+            if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+            const nonEmpty = Object.entries(r)
+              .filter(([, v]) => v !== '' && v !== null && v !== undefined)
+              .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+              .join('\n');
+            if (nonEmpty.trim()) return nonEmpty.trim();
+          }
+        }
+        return '';
+      };
+
+      if (
+        (action.includes('EMAIL') || action.includes('GMAIL') || action.includes('MAIL')) &&
+        (!resolvedArgs.body || !String(resolvedArgs.body).trim())
+      ) {
+        const fallbackBody = extractUpstreamSummaryText();
+        if (fallbackBody) resolvedArgs.body = fallbackBody;
+      }
+      if (
+        (action.includes('EMAIL') || action.includes('GMAIL') || action.includes('MAIL')) &&
+        (!resolvedArgs.subject || !String(resolvedArgs.subject).trim())
+      ) {
+        resolvedArgs.subject = 'Automated Research Summary';
+      }
+
       const started = Date.now();
       log(`Executing Composio action ${action} (${toolkit || 'external'})`, resolvedArgs);
       try {
